@@ -20,18 +20,26 @@ env/
 .vscode/
 
 # Data
-data/raw/
-data/processed/
+data/processed/*
+!data/processed/.gitkeep
 *.db
 *.sqlite
 
 # Environment
 .env
-.env.local
+.learn
 
 # OS
 .DS_Store
 Thumbs.db
+
+# IDE
+.idea/
+*.swp
+*.swo
+
+# Mediciones
+/mediciones.csv
 
 # IDE
 .idea/

@@ -1,0 +1,35 @@
+# Dependencias del Asistente Banco Faro
+# =======================================
+
+# === CORE ===
+numpy>=2.5.5
+pandas>=3.1.1
+scipy>=1.18.1
+scikit-learn>=1.9.1
+matplotlib>=3.11.2
+seaborn>=0.13.2
+
+# === Machine Learning ===
+xgboost>=3.4.1
+statsmodels>=0.15.0
+joblib>=1.4.2
+
+# === Jupyter & Visualización ===
+ipykernel>=6.29.5
+ipywidgets>=7.7.1
+ipyleaflet>=0.14.0
+
+# === Base de datos ===
+sqlalchemy>=2.0.38
+python-dotenv>=0.20.0
+psycopg2-binary>=2.9.3
+
+# === Utilidades ===
+requests>=2.27.1
+sympy>=1.10.1
+python-dateutil>=2.9.0
+colorama>=0.4.6
+packaging>=24.2
+
+# === Procesamiento de imágenes (opcional) ===
+opencv-python>=4.1.2
