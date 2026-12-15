@@ -29,6 +29,9 @@ data/processed/*
 .env
 .learn
 
+# Qdrant (índice local, se regenera al ejecutar el notebook)
+models/qdrant/
+
 # OS
 .DS_Store
 Thumbs.db
