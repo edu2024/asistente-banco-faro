@@ -2,7 +2,7 @@
 """
 server.py — Servidor FastMCP company-tools para Banco Faro.
 
-Transporte: HTTP streaming (SSE) con autenticación MCP (mcpauth).
+Transporte: Streamable HTTP (HTTP POST) — el estándar MCP moderno.
 Permite que agentes LangGraph y clientes MCP descubran y ejecuten
 herramientas de la empresa.
 
@@ -10,14 +10,17 @@ Uso:
     # Modo desarrollo (stdio) — sin autenticación completa
     python mcps/company-tools/server.py
 
-    # Modo producción (HTTP streaming con mcpauth)
+    # Modo producción (Streamable HTTP con mcpauth)
     uvicorn mcps.company_tools.server:app --host 0.0.0.0 --port 8000
 
-Transporte elegido: HTTP streaming (SSE).
+Transporte elegido: Streamable HTTP.
 Justificación:
     - Clientes remotos y múltiples agentes necesitan acceder al servidor.
-    - HTTP streaming permite autenticación OAuth MCP con mcpauth.
+    - Streamable HTTP usa POST simple (no requiere conexión persistente SSE).
+    - Compatible con langchain-mcp-adapters 0.3.2 (requiere mcp<2.0).
+    - Permite autenticación OAuth MCP con mcpauth.
     - Un solo servidor atiende a varios clientes simultáneamente.
+    - Streamable HTTP > SSE > stdio para despliegues multi-cliente remotos.
 """
 
 from __future__ import annotations
