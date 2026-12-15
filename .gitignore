@@ -44,6 +44,9 @@ Thumbs.db
 # Mediciones
 /mediciones.csv
 
+# Claves privadas (no subir)
+mcps/company_tools/private_key.json
+
 # IDE
 .idea/
 *.swp

@@ -43,6 +43,7 @@ from pydantic import BaseModel, Field
 from mcps.company_tools.logging_config import logger
 from mcps.company_tools.tools.incidents import manage_incident_ticket
 from mcps.company_tools.tools.inventory import query_inventory
+from mcps.company_tools.auth import setup_mcp_auth
 
 # ── Crear servidor FastMCP ───────────────────
 mcp = FastMCP(
@@ -130,3 +131,10 @@ if __name__ == "__main__":
 
 # ── Para uvicorn (HTTP streaming) ─────────────
 app = mcp.http_app(transport="streamable-http")
+
+
+# ── Configurar autenticación en el arranque ──
+@app.on_event("startup")
+async def startup_auth():
+    """Configura mcpauth al arrancar el servidor."""
+    await setup_mcp_auth(app)

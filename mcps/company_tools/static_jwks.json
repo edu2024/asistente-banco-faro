@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "use": "sig",
+      "alg": "RS256",
+      "kid": "banco-faro-dev-001",
+      "n": "j9E7sbLyuTbkGx-XWgAvbyKIKj9DjUDYd5_qXjIa6undZjJePixanGFIp0SynVDz4xCJuG7oiZvfuHg2kojWtGb9ovnYGzQGoCnnS_kTDp4D2ubSpvF6V4wva1GKWfjHKZFKral5RvsjGUzF8CVVABrwMM6HKtlUu2w72Kj-IN1LM6kFTfiOoLwWmi7W41VYB-88oeqkxkMlAv_vZXjMo98_WX1FopM9bTfTwvppJLNNUPxnunuV6zKK1cY57T5eQBiGMoFWHQAOWa_JzB_hTnuKLMBz5oirS5GM8EEadDa9jo_9H922oFU9yWMwlpUvTWCHhrbENtH7tjmo4NDshw",
+      "e": "AQAB"
+    }
+  ]
+}
