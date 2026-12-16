@@ -1,0 +1,246 @@
+"""
+rfp.py — Router FastAPI para el pipeline RFP Intake.
+
+Endpoints:
+  POST /api/rfp/upload — Subir PDF y crear ticket (202 Accepted)
+  GET  /api/rfp/{ticket_id} — Consultar estado del ticket
+  GET  /api/rfp/{ticket_id}/results — Resultados completos del intake
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from sqlmodel import Session, select
+
+# Intentar importar dependencias de la app existente
+try:
+    from services.agent.agent_mcp import RAIZ
+    from src.utils import get_db_session  # Ajustar según la app existente
+except ImportError:
+    RAIZ = Path(__file__).resolve().parent.parent.parent.parent
+
+from data.pipelines.rfp_intake.graph import run_pipeline_graph
+from data.pipelines.rfp_intake.models import (
+    DepartmentSection,
+    FinalDocument,
+    RFPMetadata,
+    Ticket,
+    TicketStatus,
+)
+
+router = APIRouter(prefix="/api/rfp", tags=["rfp"])
+
+# Directorio donde se almacenan los PDFs subidos
+RFP_STORAGE = Path(os.getenv("RFP_STORAGE_DIR", str(RAIZ / "data" / "raw" / "rfp")))
+
+
+def get_session() -> Session:
+    """Obtiene la sesión de base de datos. Ajustar según la app existente."""
+    # TODO: Reemplazar con la dependencia real de la app
+    from sqlmodel import create_engine
+
+    db_url = os.getenv(
+        "DATABASE_URL",
+        "postgresql://postgres:postgres@localhost:5432/healthcore",
+    )
+    engine = create_engine(db_url)
+    return Session(engine)
+
+
+@router.post("/upload", status_code=status.HTTP_202_ACCEPTED)
+async def upload_rfp(
+    file: UploadFile = File(...),
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """
+    Sube un archivo PDF de RFP y crea un ticket de procesamiento.
+
+    - Valida que sea PDF
+    - Guarda el archivo en data/raw/rfp/
+    - Crea un Ticket con status='analyzing'
+    - Inicia el pipeline asíncrono
+    - Retorna 202 con ticket_id para polling
+
+    NOTA: En esta implementación inicial, el pipeline se ejecuta
+    sincrónicamente. En producción, encolar en Celery/Redis.
+    """
+    # Validar tipo de archivo
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Solo se aceptan archivos PDF",
+        )
+
+    # Asegurar directorio de almacenamiento
+    RFP_STORAGE.mkdir(parents=True, exist_ok=True)
+
+    # Guardar archivo
+    safe_filename = f"{uuid.uuid4().hex}_{file.filename}"
+    pdf_path = RFP_STORAGE / safe_filename
+
+    with open(pdf_path, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+
+    # Crear ticket
+    ticket = Ticket(
+        rfp_id=file.filename,
+        status=TicketStatus.analyzing,
+        raw_pdf_path=str(pdf_path),
+    )
+    session.add(ticket)
+    session.commit()
+    session.refresh(ticket)
+
+    # Ejecutar pipeline (en producción iría a una cola)
+    try:
+        result = run_pipeline_graph(ticket.ticket_id, str(pdf_path), session)
+        return {
+            "ticket_id": ticket.ticket_id,
+            "status": result.get("status", "error"),
+            "detail": "Pipeline ejecutado",
+            "result": result,
+        }
+    except Exception as exc:
+        ticket.status = TicketStatus.needs_human_review
+        ticket.error_message = f"Pipeline error: {exc}"
+        session.add(ticket)
+        session.commit()
+
+        return {
+            "ticket_id": ticket.ticket_id,
+            "status": "error",
+            "detail": f"Error en pipeline: {exc}",
+        }
+
+
+@router.get("/{ticket_id}")
+async def get_ticket_status(
+    ticket_id: str,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """
+    Obtiene el estado actual de un ticket.
+    Útil para polling desde el frontend.
+    """
+    ticket = session.get(Ticket, ticket_id)
+    if not ticket:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Ticket {ticket_id} no encontrado",
+        )
+
+    response: dict[str, Any] = {
+        "ticket_id": ticket.ticket_id,
+        "rfp_id": ticket.rfp_id,
+        "status": ticket.status.value,
+        "classification_result": ticket.classification_result,
+        "classification_reason": ticket.classification_reason,
+        "phi_detected": ticket.phi_detected,
+        "error_message": ticket.error_message,
+        "created_at": ticket.created_at.isoformat(),
+        "updated_at": ticket.updated_at.isoformat(),
+    }
+
+    # Incluir metadatos si ya están disponibles
+    if ticket.status in (TicketStatus.intake_complete, TicketStatus.needs_human_review, TicketStatus.discarded):
+        metadata = session.exec(
+            select(RFPMetadata).where(RFPMetadata.ticket_id == ticket_id)
+        ).first()
+        if metadata:
+            response["metadata"] = {
+                "client_country": metadata.client_country.value,
+                "program_type": metadata.program_type,
+                "covered_population": metadata.covered_population,
+                "currency": metadata.currency,
+                "readability_score": metadata.readability_score,
+                "is_informal": metadata.is_informal,
+            }
+
+    return response
+
+
+@router.get("/{ticket_id}/results")
+async def get_ticket_results(
+    ticket_id: str,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """
+    Obtiene los resultados completos del intake.
+    """
+    ticket = session.get(Ticket, ticket_id)
+    if not ticket:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Ticket {ticket_id} no encontrado",
+        )
+
+    # Metadatos
+    metadata = session.exec(
+        select(RFPMetadata).where(RFPMetadata.ticket_id == ticket_id)
+    ).first()
+
+    # Secciones departamentales
+    sections = session.exec(
+        select(DepartmentSection).where(DepartmentSection.ticket_id == ticket_id)
+    ).all()
+
+    # Documento final
+    final_doc = session.exec(
+        select(FinalDocument).where(FinalDocument.ticket_id == ticket_id)
+    ).first()
+
+    result: dict[str, Any] = {
+        "ticket_id": ticket.ticket_id,
+        "status": ticket.status.value,
+        "classification": {
+            "result": ticket.classification_result,
+            "reason": ticket.classification_reason,
+            "phi_detected": ticket.phi_detected,
+        },
+        "metadata": None,
+        "departments": [],
+        "final_document": None,
+    }
+
+    if metadata:
+        result["metadata"] = {
+            "client_name": metadata.client_name,
+            "client_country": metadata.client_country.value,
+            "program_type": metadata.program_type,
+            "covered_population": metadata.covered_population,
+            "deadline": metadata.deadline,
+            "budget_range": metadata.budget_range,
+            "currency": metadata.currency,
+            "readability_score": metadata.readability_score,
+            "is_informal": metadata.is_informal,
+        }
+
+    if sections:
+        result["departments"] = [
+            {
+                "department_id": section.department_id.value,
+                "key_aspects": json.loads(section.key_aspects) if section.key_aspects else [],
+                "evaluation": json.loads(section.evaluation_results) if section.evaluation_results else {},
+                "contains_phi": section.contains_phi,
+                "approval_status": section.approval_status.value,
+                "approver": section.approver,
+            }
+            for section in sections
+        ]
+
+    if final_doc:
+        result["final_document"] = {
+            "sections": json.loads(final_doc.sections) if final_doc.sections else {},
+            "currency": final_doc.currency,
+            "generated_at": final_doc.generated_at.isoformat(),
+        }
+
+    return result
