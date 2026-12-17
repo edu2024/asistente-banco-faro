@@ -1,0 +1,1 @@
+# company-tools — FastMCP server con herramientas de la empresa

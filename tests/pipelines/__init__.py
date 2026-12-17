@@ -1,0 +1,1 @@
+"""Init para tests de pipelines."""
