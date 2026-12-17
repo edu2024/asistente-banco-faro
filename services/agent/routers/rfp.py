@@ -2,9 +2,10 @@
 rfp.py — Router FastAPI para el pipeline RFP Intake.
 
 Endpoints:
-  POST /api/rfp/upload — Subir PDF y crear ticket (202 Accepted)
-  GET  /api/rfp/{ticket_id} — Consultar estado del ticket
-  GET  /api/rfp/{ticket_id}/results — Resultados completos del intake
+  POST /api/rfp/upload   — Subir PDF, crear ticket y encolar tarea Celery (202 Accepted)
+  GET  /api/rfp/{ticket_id}   — Consultar estado del ticket
+  GET  /api/rfp/{ticket_id}/results  — Resultados completos del intake
+  GET  /tasks/{task_id}   — Consultar estado de una tarea Celery
 """
 
 from __future__ import annotations
@@ -27,7 +28,6 @@ try:
 except ImportError:
     RAIZ = Path(__file__).resolve().parent.parent.parent.parent
 
-from data.pipelines.rfp_intake.graph import run_pipeline_graph
 from data.pipelines.rfp_intake.models import (
     DepartmentSection,
     FinalDocument,
@@ -35,6 +35,9 @@ from data.pipelines.rfp_intake.models import (
     Ticket,
     TicketStatus,
 )
+
+from services.celery_app import celery_app
+from services.tasks.rfp_tasks import generate_report
 
 router = APIRouter(prefix="/api/rfp", tags=["rfp"])
 
@@ -55,22 +58,44 @@ def get_session() -> Session:
     return Session(engine)
 
 
+# ── Mapeo de estados de Celery → estados públicos ──
+
+STATUS_MAP = {
+    "PENDING": "pending",
+    "RECEIVED": "received",
+    "STARTED": "started",
+    "SUCCESS": "success",
+    "FAILURE": "failure",
+    "REVOKED": "revoked",
+    "REJECTED": "rejected",
+    "RETRY": "retry",
+}
+
+
+# ── Endpoints ──────────────────────────────────
+
 @router.post("/upload", status_code=status.HTTP_202_ACCEPTED)
 async def upload_rfp(
     file: UploadFile = File(...),
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """
-    Sube un archivo PDF de RFP y crea un ticket de procesamiento.
+    Sube un archivo PDF de RFP y encola su procesamiento asíncrono.
 
     - Valida que sea PDF
     - Guarda el archivo en data/raw/rfp/
     - Crea un Ticket con status='analyzing'
-    - Inicia el pipeline asíncrono
-    - Retorna 202 con ticket_id para polling
+    - Encola la tarea ``generate_report`` en Celery
+    - Retorna 202 con ``task_id`` y ``ticket_id`` para hacer polling
 
-    NOTA: En esta implementación inicial, el pipeline se ejecuta
-    sincrónicamente. En producción, encolar en Celery/Redis.
+    Uso típico:
+        ```
+        curl -X POST -F "file=@rfp.pdf" http://localhost:8000/api/rfp/upload
+        # → 202 {"ticket_id": "HC-…", "task_id": "…", "status": "processing"}
+
+        curl http://localhost:8000/api/rfp/upload/tasks/<task_id>
+        # → {"task_id": "…", "status": "started", ...}
+        ```
     """
     # Validar tipo de archivo
     if not file.filename or not file.filename.lower().endswith(".pdf"):
@@ -99,26 +124,15 @@ async def upload_rfp(
     session.commit()
     session.refresh(ticket)
 
-    # Ejecutar pipeline (en producción iría a una cola)
-    try:
-        result = run_pipeline_graph(ticket.ticket_id, str(pdf_path), session)
-        return {
-            "ticket_id": ticket.ticket_id,
-            "status": result.get("status", "error"),
-            "detail": "Pipeline ejecutado",
-            "result": result,
-        }
-    except Exception as exc:
-        ticket.status = TicketStatus.needs_human_review
-        ticket.error_message = f"Pipeline error: {exc}"
-        session.add(ticket)
-        session.commit()
+    # Encolar tarea asíncrona en Celery (pasa solo datos ligeros)
+    task = generate_report.delay(ticket_id=ticket.ticket_id, pdf_path=str(pdf_path))
 
-        return {
-            "ticket_id": ticket.ticket_id,
-            "status": "error",
-            "detail": f"Error en pipeline: {exc}",
-        }
+    return {
+        "ticket_id": ticket.ticket_id,
+        "task_id": task.id,
+        "status": "processing",
+        "detail": "Pipeline encolado para ejecución asíncrona",
+    }
 
 
 @router.get("/{ticket_id}")
@@ -244,3 +258,61 @@ async def get_ticket_results(
         }
 
     return result
+
+
+# ── Endpoint de estado de tarea ────────────────
+
+@router.get("/tasks/{task_id}")
+async def get_task_status(
+    task_id: str,
+) -> dict[str, Any]:
+    """
+    Consulta el estado de una tarea Celery encolada.
+
+    Mapea el estado interno de Celery a valores públicos legibles:
+      PENDING → pending
+      RECEIVED → received
+      STARTED → started
+      SUCCESS → success
+      FAILURE → failure
+      REVOKED → revoked
+      REJECTED → rejected
+      RETRY → retry
+
+    Args:
+        task_id: ID de la tarea Celery (UUID).
+
+    Returns:
+        Dict con task_id, status, result (si success) o error (si failure).
+    """
+    try:
+        async_result = celery_app.AsyncResult(task_id)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Task {task_id} no encontrada",
+        )
+
+    celery_state = async_result.state
+    public_status = STATUS_MAP.get(celery_state, "unknown")
+
+    response: dict[str, Any] = {
+        "task_id": task_id,
+        "status": public_status,
+        "celery_state": celery_state,
+    }
+
+    if async_result.successful():
+        response["result"] = async_result.result
+    elif async_result.failed():
+        # Extraer mensaje de error legible
+        try:
+            exc = async_result.result
+            response["error"] = str(exc)
+        except Exception:
+            response["error"] = "Unknown failure"
+
+    if async_result.date_done:
+        response["date_done"] = async_result.date_done.isoformat()
+
+    return response
