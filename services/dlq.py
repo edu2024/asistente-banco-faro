@@ -2,12 +2,12 @@
 services/dlq.py — Dead-Letter Queue para tareas fallidas de Celery.
 
 Cuando una tarea agota todos sus reintentos, se registra aquí.
-La tabla ``dlq_tasks`` se crea automáticamente por SQLModel.
+La tabla ``dlq_tasks`` se crea mediante migración (db/002_dlq_tasks.sql).
+El modelo SQLModel se usa solo para lectura/inserción vía SQLAlchemy.
 """
 
 from __future__ import annotations
 
-import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -23,18 +23,15 @@ engine = create_engine(DATABASE_URL, echo=False)
 
 
 class DLQEntry(SQLModel, table=True):
-    """Registro de tarea fallida enviada a la cola de mensajes muertos."""
+    """Registro de tarea fallida enviada a la Dead-Letter Queue."""
 
     __tablename__ = "dlq_tasks"
 
-    id: str = Field(
-        default_factory=lambda: str(uuid.uuid4()),
-        primary_key=True,
-    )
-    task_id: str = Field(index=True, description="ID de Celery (UUID)")
+    id: int = Field(default=None, primary_key=True)  # SERIAL, autogenerado por DB
+    task_id: str = Field(sa_column_kwargs={"unique": True}, description="UUID de la tarea Celery")
     task_name: str = Field(description="Nombre de la tarea, ej. generate_report")
-    attempt: int = Field(description="Número de intentos realizados")
-    error_message: str = Field(default="", description="Mensaje de error completo")
+    attempt: int = Field(description="Número de intento final (4º intento)")
+    error_message: str = Field(default="", description="Último mensaje de excepción")
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
     )
@@ -47,13 +44,14 @@ def record_dlq_entry(
     error_message: str,
 ) -> DLQEntry:
     """
-    Inserta un registro en la tabla DLQ.
+    Inserta un registro en la tabla DLQ — llamado desde el handler
+    MaxRetriesExceededError de la tarea.
 
     Args:
-        task_id: ID de la tarea Celery.
+        task_id: UUID de la tarea Celery.
         task_name: Nombre de la tarea.
-        attempt: Número de intentos.
-        error_message: Mensaje de error.
+        attempt: Número de intentos realizados.
+        error_message: Mensaje de error completo.
 
     Returns:
         La instancia DLQEntry creada.

@@ -37,7 +37,7 @@ from data.pipelines.rfp_intake.models import (
 )
 
 from services.celery_app import celery_app
-from services.tasks.rfp_tasks import generate_report
+from services.tasks.rfp_tasks import generate_report_task
 
 router = APIRouter(prefix="/api/rfp", tags=["rfp"])
 
@@ -59,16 +59,18 @@ def get_session() -> Session:
 
 
 # ── Mapeo de estados de Celery → estados públicos ──
+# Contrato de API: pending, started, success, failure
 
 STATUS_MAP = {
     "PENDING": "pending",
-    "RECEIVED": "received",
+    "RECEIVED": "pending",
     "STARTED": "started",
     "SUCCESS": "success",
     "FAILURE": "failure",
-    "REVOKED": "revoked",
-    "REJECTED": "rejected",
-    "RETRY": "retry",
+    "REVOKED": "failure",
+    "REJECTED": "failure",
+    "RETRY": "pending",
+    "IGNORED": "failure",
 }
 
 
@@ -124,8 +126,8 @@ async def upload_rfp(
     session.commit()
     session.refresh(ticket)
 
-    # Encolar tarea asíncrona en Celery (pasa solo datos ligeros)
-    task = generate_report.delay(ticket_id=ticket.ticket_id, pdf_path=str(pdf_path))
+    # Encolar tarea asíncrona en Celery (pasa solo identificadores ligeros)
+    task = generate_report_task.delay(ticket_id=ticket.ticket_id, pdf_path=str(pdf_path))
 
     return {
         "ticket_id": ticket.ticket_id,
@@ -299,7 +301,7 @@ async def get_task_status(
     response: dict[str, Any] = {
         "task_id": task_id,
         "status": public_status,
-        "celery_state": celery_state,
+        "result": None,
     }
 
     if async_result.successful():
@@ -308,9 +310,9 @@ async def get_task_status(
         # Extraer mensaje de error legible
         try:
             exc = async_result.result
-            response["error"] = str(exc)
+            response["result"] = str(exc)
         except Exception:
-            response["error"] = "Unknown failure"
+            response["result"] = "Unknown failure"
 
     if async_result.date_done:
         response["date_done"] = async_result.date_done.isoformat()

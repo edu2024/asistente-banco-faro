@@ -1,7 +1,7 @@
 """
 services/tasks/rfp_tasks.py — Tareas asíncronas del pipeline RFP Intake.
 
-generate_report:
+generate_report_task:
     Ejecuta run_pipeline_graph de forma asíncrona con Celery.
     Retry con backoff exponencial (10 s, 20 s, 40 s).
     Tras 3 fallos escribe en la Dead-Letter Queue (DLQ).
@@ -10,6 +10,8 @@ generate_report:
 from __future__ import annotations
 
 import logging
+import os
+import time
 import traceback
 from datetime import datetime, timezone
 
@@ -24,7 +26,6 @@ logger = logging.getLogger(__name__)
 
 # ── Database engine (compartido con el worker) ──
 # La URL se lee de DATABASE_URL (configurada en el entorno del worker)
-import os
 DATABASE_URL = os.environ.get(
     "DATABASE_URL",
     "postgresql://postgres:postgres@localhost:5432/asistente_banco_faro",
@@ -40,9 +41,12 @@ engine = create_engine(DATABASE_URL, echo=False)
     reject_on_worker_lost=True,
     serializer="json",
 )
-def generate_report(self, ticket_id: str, pdf_path: str) -> dict:
+def generate_report_task(self, ticket_id: str, pdf_path: str) -> dict:
     """
     Ejecuta el pipeline completo de RFP Intake de forma asíncrona.
+
+    La carga útil del mensaje contiene solo identificadores ligeros
+    (ticket_id, pdf_path), no el contenido completo del archivo.
 
     Args:
         ticket_id: ID del ticket a procesar (ej. HC-ABC12345).
@@ -54,13 +58,8 @@ def generate_report(self, ticket_id: str, pdf_path: str) -> dict:
     Raises:
         self.retry: si falla (backoff exponencial: 10, 20, 40 s).
     """
+    started = time.monotonic()
     attempt = self.request.retries + 1
-    logger.info(
-        "generate_report | task_id=%s ticket_id=%s attempt=%d",
-        self.request.id,
-        ticket_id,
-        attempt,
-    )
 
     try:
         with Session(engine) as session:
@@ -70,51 +69,44 @@ def generate_report(self, ticket_id: str, pdf_path: str) -> dict:
                 db_session=session,
             )
 
+        duration_ms = int((time.monotonic() - started) * 1000)
         logger.info(
-            "generate_report | task_id=%s ticket_id=%s status=%s",
-            self.request.id,
-            ticket_id,
-            result.get("status", "unknown"),
+            "task_id=%s attempt=%s status=success duration_ms=%s",
+            self.request.id, attempt, duration_ms,
         )
         return result
 
     except Exception as exc:
+        duration_ms = int((time.monotonic() - started) * 1000)
         logger.error(
-            "generate_report | task_id=%s ticket_id=%s attempt=%d error=%s",
-            self.request.id,
-            ticket_id,
-            attempt,
-            str(exc),
+            "task_id=%s attempt=%s status=failure duration_ms=%s error=%s",
+            self.request.id, attempt, duration_ms, exc,
         )
 
         if attempt < self.max_retries:
-            backoff = self.default_retry_delay * (2 ** (attempt - 1))
+            countdown = 10 * (2 ** self.request.retries)  # 10, 20, 40 seconds
             logger.warning(
-                "generate_report | retrying in %ds (attempt %d/%d)",
-                backoff,
-                attempt,
-                self.max_retries,
+                "task_id=%s attempt=%s status=retry countdown=%ds",
+                self.request.id, attempt, countdown,
             )
-            raise self.retry(exc=exc, countdown=backoff)
+            raise self.retry(exc=exc, countdown=countdown)
 
-        # ── Dead-Letter Queue — último fallo ──
+        # ── Dead-Letter Queue — último fallo (MaxRetriesExceededError) ──
         logger.error(
-            "generate_report | DLQ task_id=%s ticket_id=%s attempts=%d",
-            self.request.id,
-            ticket_id,
-            attempt,
+            "task_id=%s attempt=%s status=dlq",
+            self.request.id, attempt,
         )
 
         try:
             record_dlq_entry(
                 task_id=self.request.id,
-                task_name="generate_report",
+                task_name="generate_report_task",
                 attempt=attempt,
                 error_message=f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
             )
         except Exception as dlq_err:
             logger.error(
-                "generate_report | DLQ write failed: %s", dlq_err,
+                "task_id=%s dlq_write_error=%s", self.request.id, dlq_err,
             )
 
         # Actualizar estado del ticket a error
@@ -128,7 +120,7 @@ def generate_report(self, ticket_id: str, pdf_path: str) -> dict:
                     session.commit()
         except Exception as db_err:
             logger.error(
-                "generate_report | DB update failed: %s", db_err,
+                "task_id=%s db_update_error=%s", self.request.id, db_err,
             )
 
         raise
