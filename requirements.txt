@@ -33,3 +33,15 @@ packaging>=24.2
 
 # === Procesamiento de imágenes (opcional) ===
 opencv-python>=4.1.2
+
+# === Servidor MCP (Práctico MCP) ===
+fastmcp>=4.2.0
+mcpauth>=0.1.0
+langchain-mcp-adapters>=0.3.0
+mcp>=1.30.0,<2.0
+httpx>=0.27.0
+pyjwt>=2.8.0
+cryptography>=41.0.0
+joserfc>=1.0.0
+uvicorn>=0.29.0
+fastapi>=0.115.0

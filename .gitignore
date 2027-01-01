@@ -29,6 +29,9 @@ data/processed/*
 .env
 .learn
 
+# Qdrant (índice local, se regenera al ejecutar el notebook)
+models/qdrant/
+
 # OS
 .DS_Store
 Thumbs.db
@@ -40,6 +43,9 @@ Thumbs.db
 
 # Mediciones
 /mediciones.csv
+
+# Claves privadas (no subir)
+mcps/company_tools/private_key.json
 
 # IDE
 .idea/

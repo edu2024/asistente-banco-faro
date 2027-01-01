@@ -1,0 +1,14 @@
+[
+  {"numero": 1,  "pregunta": "¿qué tipos de cuenta hay?",                              "documento": "cuentas.md"},
+  {"numero": 2,  "pregunta": "¿cuánto cuesta la tarjeta de crédito?",                  "documento": "comisiones-y-tarifas.md"},
+  {"numero": 3,  "pregunta": "¿qué límite tiene la tarjeta?",                           "documento": "tarjeta-de-credito.md"},
+  {"numero": 4,  "pregunta": "¿qué pasa si me paso del límite?",                       "documento": "tarjeta-de-credito.md"},
+  {"numero": 5,  "pregunta": "¿qué hace Faro Envía?",                                 "documento": "faro-envia.md"},
+  {"numero": 6,  "pregunta": "¿dónde puedo retirar efectivo?",                         "documento": "tarjetas.md"},
+  {"numero": 7,  "pregunta": "¿cuánto tarda una transferencia?",                       "documento": "transferencias.md"},
+  {"numero": 8,  "pregunta": "¿cómo se abre una cuenta?",                              "documento": "alta-y-documentacion.md"},
+  {"numero": 9,  "pregunta": "¿qué comisiones tiene la tarjeta de crédito?",            "documento": "tarjeta-de-credito.md"},
+  {"numero": 10, "pregunta": "¿cómo domicilio un recibo?",                             "documento": "recibos-domiciliados.md"},
+  {"numero": 11, "pregunta": "¿qué es un plazo fijo?",                                 "documento": "ahorro-y-depositos.md"},
+  {"numero": 12, "pregunta": "¿qué plazo de devolución tienen los recibos?",            "documento": "recibos-domiciliados.md"}
+]
