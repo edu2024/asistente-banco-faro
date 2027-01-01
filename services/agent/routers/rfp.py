@@ -14,6 +14,8 @@ import json
 import os
 import shutil
 import uuid
+
+from pydantic import BaseModel
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -456,3 +458,258 @@ async def generate_responses_async(
         "status": "processing",
         "detail": "Pipeline Parte 2 encolado para ejecución asíncrona",
     }
+
+
+# ── Endpoints de la Parte 3 (aprobación y cierre) ──────────────────
+
+from data.pipelines.rfp_produce.checkpointer import get_checkpointer
+from data.pipelines.rfp_produce.models import (
+    DepartmentApprovalStatus,
+    ProduceState,
+    ResumePayload,
+    TicketProduceStatus,
+)
+from data.pipelines.rfp_produce.orchestrator import (
+    run_pipeline_part3,
+    resume_and_continue,
+)
+
+
+def _require_produce_state(ticket_id: str) -> ProduceState:
+    """Carga el ProduceState desde el checkpointer o lanza 404."""
+    cp = get_checkpointer()
+    thread_id = cp.global_thread_id(ticket_id)
+    state = cp.load(thread_id)
+    if state is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Ticket {ticket_id} no tiene estado de producción. "
+                   "Ejecute POST /api/rfp/{ticket_id}/produce primero.",
+        )
+    return state
+
+
+class ApproveRequest(BaseModel):
+    """Cuerpo para approve/reject/request-changes."""
+    department: str
+    actor: str
+    comment: str = ""
+    requested_changes: str = ""
+
+
+@router.post("/{ticket_id}/produce")
+async def start_produce(
+    ticket_id: str,
+) -> dict[str, Any]:
+    """
+    Inicia la Parte 3 del pipeline para un ticket (aprobación y cierre).
+
+    Construye el ``ProduceState`` a partir de los datos del ticket
+    (departments, evaluations, etc.) y lo persiste en el checkpointer.
+    Retorna el estado inicial con el primer departamento interrumpido.
+
+    Requires: ticket en estado ``responses_generated`` (Parte 2 completada).
+
+    Returns:
+        Dict con ticket_id, status, active_interrupt, departments.
+    """
+    cp = get_checkpointer()
+    thread_id = cp.global_thread_id(ticket_id)
+
+    # Verificar si ya existe un estado
+    existing = cp.load(thread_id)
+    if existing is not None:
+        return {
+            "ticket_id": ticket_id,
+            "status": existing.status,
+            "active_interrupt": existing.active_interrupt,
+            "departments": {
+                dept: status.value if isinstance(status, DepartmentApprovalStatus) else status
+                for dept, status in existing.departments.items()
+            },
+            "phi_detected": existing.phi_detected_any,
+            "detail": "Pipeline ya iniciado. Use GET /produce-status para más detalles.",
+        }
+
+    # Construir handoff desde datos del ticket
+    session = get_session()
+    try:
+        ticket = session.get(Ticket, ticket_id)
+        if not ticket:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Ticket {ticket_id} no encontrado",
+            )
+
+        metadata = session.exec(
+            select(RFPMetadata).where(RFPMetadata.ticket_id == ticket_id)
+        ).first()
+
+        sections = session.exec(
+            select(DepartmentSection).where(DepartmentSection.ticket_id == ticket_id)
+        ).all()
+
+        # Construir handoff dict
+        departments: list[str] = []
+        department_drafts: dict[str, str] = {}
+        department_evaluations: dict[str, dict] = {}
+        department_summaries: dict[str, str] = {}
+
+        for sec in sections:
+            dept = sec.department_id
+            departments.append(dept)
+            department_drafts[dept] = sec.draft_content or ""
+            eval_data = json.loads(sec.evaluation_results) if sec.evaluation_results else {}
+            department_evaluations[dept] = eval_data
+            department_summaries[dept] = f"Executive summary for {dept}."
+
+        handoff = {
+            "ticket_id": ticket.ticket_id,
+            "client_country": metadata.client_country.value if metadata else "US",
+            "currency": metadata.currency if metadata else "USD",
+            "departments": departments,
+            "department_drafts": department_drafts,
+            "department_evaluations": department_evaluations,
+            "department_summaries": department_summaries,
+            "clinical_capacity": getattr(metadata, "clinical_capacity", 50000),
+            "covered_population": getattr(metadata, "covered_population", 45000),
+            "baa_clause_present": not ticket.phi_detected,
+            "phi_detected_any": ticket.phi_detected or False,
+        }
+
+        state = run_pipeline_part3(handoff, checkpointer=cp)
+    finally:
+        session.close()
+
+    return {
+        "ticket_id": ticket_id,
+        "status": state.status,
+        "active_interrupt": state.active_interrupt,
+        "phi_detected": state.phi_detected_any,
+        "departments": {
+            dept: status.value if isinstance(status, DepartmentApprovalStatus) else status
+            for dept, status in state.departments.items()
+        },
+        "detail": "Pipeline Parte 3 iniciado. Use POST /approve, /reject o /request-changes.",
+    }
+
+
+@router.post("/{ticket_id}/approve")
+async def approve_department(
+    ticket_id: str,
+    body: ApproveRequest,
+) -> dict[str, Any]:
+    """
+    Aprueba un departamento.
+
+    Body: {"department": "revenue", "actor": "Tom Callahan", "comment": "OK"}
+    """
+    return _apply_resume(ticket_id, body, DepartmentApprovalStatus.approved)
+
+
+@router.post("/{ticket_id}/reject")
+async def reject_department(
+    ticket_id: str,
+    body: ApproveRequest,
+) -> dict[str, Any]:
+    """
+    Rechaza un departamento → el ticket se descarta.
+
+    Body: {"department": "revenue", "actor": "Tom Callahan", "comment": "No viable"}
+    """
+    return _apply_resume(ticket_id, body, DepartmentApprovalStatus.rejected)
+
+
+@router.post("/{ticket_id}/request-changes")
+async def request_changes(
+    ticket_id: str,
+    body: ApproveRequest,
+) -> dict[str, Any]:
+    """
+    Solicita cambios en un departamento.
+
+    Body: {"department": "clinical", "actor": "Dr. Marcus Reid",
+           "comment": "Need detail", "requested_changes": "Add section 2.4"}
+    """
+    return _apply_resume(ticket_id, body, DepartmentApprovalStatus.changes_requested)
+
+
+def _apply_resume(
+    ticket_id: str,
+    body: ApproveRequest,
+    decision: DepartmentApprovalStatus,
+) -> dict[str, Any]:
+    """Aplica un resume al estado de producción."""
+    cp = get_checkpointer()
+    state = _require_produce_state(ticket_id)
+
+    resume = ResumePayload(
+        department=body.department,
+        decision=decision,
+        actor=body.actor,
+        comment=body.comment,
+        requested_changes=body.requested_changes,
+    )
+
+    try:
+        state = resume_and_continue(state, resume, checkpointer=cp)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        )
+
+    return _produce_status_response(state)
+
+
+@router.get("/{ticket_id}/produce-status")
+async def get_produce_status(
+    ticket_id: str,
+) -> dict[str, Any]:
+    """
+    Obtiene el estado actual del pipeline de producción (Parte 3).
+
+    Returns:
+        Dict con ticket_id, status, departments, arbitration_results,
+        trace resumido, final_document (si existe).
+    """
+    state = _require_produce_state(ticket_id)
+    return _produce_status_response(state)
+
+
+def _produce_status_response(state: ProduceState) -> dict[str, Any]:
+    """Construye la respuesta estandarizada para el estado de producción."""
+    response: dict[str, Any] = {
+        "ticket_id": state.ticket_id,
+        "status": state.status,
+        "active_interrupt": state.active_interrupt,
+        "phi_detected": state.phi_detected_any,
+        "error_message": state.error_message,
+        "iteration_count": state.iteration_count,
+        "departments": {
+            dept: status.value if isinstance(status, DepartmentApprovalStatus) else status
+            for dept, status in state.departments.items()
+        },
+        "approval_comments": state.approval_comments,
+        "trace_summary": {
+            "total_entries": len(state.trace),
+            "agents": list({t.agent for t in state.trace}),
+        },
+    }
+
+    if state.final_document:
+        response["final_document"] = state.final_document
+
+    if state.arbitration_results:
+        response["arbitration_results"] = [
+            {
+                "conflict_id": r.conflict_id,
+                "departments": r.departments,
+                "arbiter": r.arbiter,
+                "resolution": r.resolution,
+                "next_action": r.next_action,
+            }
+            for r in state.arbitration_results
+        ]
+
+    return response
