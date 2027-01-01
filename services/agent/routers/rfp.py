@@ -318,3 +318,141 @@ async def get_task_status(
         response["date_done"] = async_result.date_done.isoformat()
 
     return response
+
+
+# ── Endpoints de la Parte 2 (generación de respuestas) ─────────────────
+
+@router.post("/{ticket_id}/generate")
+async def generate_responses(
+    ticket_id: str,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """
+    Inicia la Parte 2 del pipeline: generación de respuestas por departamento.
+
+    Requiere que el ticket esté en estado ``intake_complete``.
+    Ejecuta el ciclo generador-evaluador para cada departamento involucrado
+    y produce el handoff para la Parte 3 (aprobación).
+
+    Returns:
+        Dict con ticket_id, new_status, departments, handoff resumido.
+    """
+    ticket = session.get(Ticket, ticket_id)
+    if not ticket:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Ticket {ticket_id} no encontrado",
+        )
+
+    if ticket.status != TicketStatus.intake_complete:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Ticket {ticket_id} está en estado '{ticket.status.value}', "
+                "se requiere 'intake_complete' para generar respuestas."
+            ),
+        )
+
+    # ── Obtener metadatos ───────────────────────
+    metadata = session.exec(
+        select(RFPMetadata).where(RFPMetadata.ticket_id == ticket_id)
+    ).first()
+    client_country = metadata.client_country.value if metadata else "US"
+    currency = metadata.currency if metadata else "USD"
+
+    # ── Obtener secciones departamentales ───────
+    sections = session.exec(
+        select(DepartmentSection).where(DepartmentSection.ticket_id == ticket_id)
+    ).all()
+
+    dept_key_aspects: dict[str, list[str]] = {}
+    for sec in sections:
+        aspects = json.loads(sec.key_aspects) if sec.key_aspects else []
+        dept_key_aspects[sec.department_id] = aspects
+
+    # ── Ejecutar pipeline ───────────────────────
+    from data.pipelines.rfp_response.orchestrator import run_pipeline_part2
+
+    # Asignamos los datos necesarios al ticket
+    rfp_summary = ""
+    if metadata:
+        # El resumen vendría del synthesizer de Parte 1
+        pass
+
+    # Para este endpoint síncrono, ejecutamos inline:
+    # En producción, esto debería ir a Celery (ver tarea abajo)
+    try:
+        handoff = run_pipeline_part2(ticket)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        )
+
+    # ── Persistir resultados ────────────────────
+    for dept_data in handoff["departments"]:
+        section = session.exec(
+            select(DepartmentSection).where(
+                DepartmentSection.ticket_id == ticket_id,
+                DepartmentSection.department_id == dept_data["department"],
+            )
+        ).first()
+        if section:
+            section.draft_content = dept_data["assigned_content"]
+            section.evaluation_results = json.dumps(dept_data["evaluation"])
+            section.contains_phi = dept_data["evaluation"]["compliance"]["contains_phi"]
+            section.needs_human_review = dept_data["needs_human_review"]
+
+    session.add(ticket)
+    session.commit()
+
+    return {
+        "ticket_id": ticket.ticket_id,
+        "new_status": ticket.status.value,
+        "departments": [
+            {
+                "department": d["department"],
+                "overall_pass": d["evaluation"]["overall_pass"],
+                "needs_human_review": d["needs_human_review"],
+            }
+            for d in handoff["departments"]
+        ],
+    }
+
+
+@router.post("/{ticket_id}/generate/async")
+async def generate_responses_async(
+    ticket_id: str,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    """
+    Encola la Parte 2 como tarea Celery asíncrona.
+
+    Similar a ``POST /upload``, retorna 202 con ``task_id`` para polling.
+    """
+    ticket = session.get(Ticket, ticket_id)
+    if not ticket:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Ticket {ticket_id} no encontrado",
+        )
+
+    if ticket.status != TicketStatus.intake_complete:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Ticket {ticket_id} está en estado '{ticket.status.value}', "
+                "se requiere 'intake_complete'."
+            ),
+        )
+
+    # Encolar tarea (crear función en services/tasks/rfp_tasks.py)
+    from services.tasks.rfp_tasks import generate_response_task
+    task = generate_response_task.delay(ticket_id=ticket.ticket_id)
+
+    return {
+        "ticket_id": ticket.ticket_id,
+        "task_id": task.id,
+        "status": "processing",
+        "detail": "Pipeline Parte 2 encolado para ejecución asíncrona",
+    }
